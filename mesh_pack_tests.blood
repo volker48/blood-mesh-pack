@@ -1,0 +1,140 @@
+namespace mesh_pack
+
+test "packed_vertex_layout" {
+    assert(std.mem.size_of<Vec3>() == 12)
+    assert(std.mem.size_of<Aabb>() == 24)
+    assert(std.mem.size_of<PackedVertex>() == 20)
+}
+
+test "bad_magic_and_truncated" {
+    let short: Vec<u8> = [0x43, 0x43, 0x4D]
+    let r1 = try decode(short)
+    assert(r1 is .Err(.Truncated))
+
+    let bad: Vec<u8> = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    let r2 = try decode(bad)
+    assert(r2 is .Err(.BadMagic))
+}
+
+test "hostile_metadata_rejected_without_trapping" {
+    let meta = """
+{"v":2,"models":[{"key":"x","min":[0,0,0],"max":[1,1,1],"nodes":{},"parts":[{"node":"","layer":"opaque","tinted":false,"vCount":9223372036854775807,"iCount":3,"idx32":false,"min":[0,0,0],"max":[1,1,1],"posOff":18446744073709551615,"normOff":0,"colOff":0,"idxOff":0}]}]}
+"""
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("CCMP")
+    bytes.push_u32_le(meta.len().to_u32())
+    bytes.push_str(meta)
+    let pad = (4 - (meta.len() & 3)) & 3
+    for _ in 0..pad { bytes.push_byte(0) }
+    let r = try decode(bytes.view_of())
+    assert(r is .Err(.OutOfBounds))
+
+    let bad_ver = """
+{"v":4294967296,"models":[]}
+"""
+    let b2 = std.bytes.Bytes.new()
+    b2.push_str("CCMP")
+    b2.push_u32_le(bad_ver.len().to_u32())
+    b2.push_str(bad_ver)
+    let pad2 = (4 - (bad_ver.len() & 3)) & 3
+    for _ in 0..pad2 { b2.push_byte(0) }
+    let r2 = try decode(b2.view_of())
+    assert(r2 is .Err(.BadMeta))
+}
+
+test "a model whose box is not made of finite numbers is refused" {
+    // Too large for an f32, and too large for the f64 the number is read as.
+    for corner in ["[0,1e39,0]", "[0,0,-1e39]", "[1e999,0,0]"] {
+        let meta = "{\"v\":2,\"models\":[{\"key\":\"x\",\"min\":[0,0,0],\"max\":$corner,\"nodes\":{},\"parts\":[]}]}"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("CCMP")
+        bytes.push_u32_le(meta.len().to_u32())
+        bytes.push_str(meta)
+        let pad = (4 - (meta.len() & 3)) & 3
+        for _ in 0..pad { bytes.push_byte(0) }
+        assert (try decode(bytes.view_of())) is .Err(.BadMeta)
+    }
+    // A part's box places its vertices: corners that are finite and further apart than an
+    // f32 can say would place every one of them at infinity.
+    for low in ["-3e38", "0"] {
+        let outcome = try decode(part_asset(2, "[$low,0,0]", "[3e38,1,1]", 3, false))
+        assert (outcome is .Err(.BadMeta)) == (low == "-3e38") && (outcome is .Ok(_)) == (low == "0")
+    }
+    let meta = "{\"v\":2,\"models\":[{\"key\":\"x\",\"min\":[0,0,0],\"max\":[1,1,1],\"nodes\":{},\"parts\":[]}]}"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("CCMP")
+    bytes.push_u32_le(meta.len().to_u32())
+    bytes.push_str(meta)
+    let pad = (4 - (meta.len() & 3)) & 3
+    for _ in 0..pad { bytes.push_byte(0) }
+    assert (try decode(bytes.view_of())) is .Ok(_)
+}
+
+priv fn part_asset(version: u32, lo: str, hi: str, count: u64, wide: bool) -> Vec<u8> {
+    let meta = """
+{"v":$version,"models":[{"key":"x","min":$lo,"max":$hi,"nodes":{"segment":[$lo,$hi]},
+"parts":[{"node":"segment","layer":"opaque","tinted":false,"vCount":3,"iCount":$count,"idx32":$wide,
+"min":$lo,"max":$hi,"posOff":0,"normOff":18,"colOff":27,"idxOff":39}]}]}
+"""
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("CCMP")
+    bytes.push_u32_le(meta.len().to_u32())
+    bytes.push_str(meta)
+    let pad = (4 - (meta.len() & 3)) & 3
+    let stride: u64 = if wide { 4 } else { 2 }
+    for _ in 0..(pad + 39 + stride * count) { bytes.push_byte(0) }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+test "CCMP extreme same-sign boxes place vertices and pivots at a finite centre" {
+    for version in [1u32, 2] {
+        let asset = part_asset(version, "[2e38,-3e38,2e38]", "[3e38,-2e38,3e38]", 3, false)
+        let bundle = decode(asset)?
+        let model = bundle.models[0]
+        let centre = model.nodes[0].pivot
+        let v = model.parts[0].vertices[0]
+        assert v.px > 2e38 && v.px < 3e38 && v.py == -v.px && v.pz == v.px
+        assert centre == vec3(v.px, v.py, v.pz)
+        // The most negative i16 goes one step farther than the positive limit.
+        let bad = part_asset(version, "[-3.4028234e38,0,0]", "[0,1,1]", 3, false)
+        assert (try decode(bad)) is .Err(.BadMeta)
+    }
+}
+
+test "CCMP parts require one or more complete triangles before packing" {
+    for version in [1u32, 2] {
+        for wide in [false, true] {
+            for count in [3u64, 6, 4, 5, 1, 2, 0] {
+                let asset = part_asset(version, "[0,0,0]", "[1,1,1]", count, wide)
+                let result = try decode(asset)
+                if count == 3 || count == 6 {
+                    assert result is .Ok(bundle) && bundle.total_indices() == count
+                } else {
+                    assert result is .Err(.BadMeta)
+                }
+            }
+        }
+    }
+}
+
+test "decode the packer triangle" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("testdata/triangle.ccmp")?
+        let bundle = decode(bytes)?
+        assert bundle.version == 2 && bundle.models.len() == 1
+        assert bundle.total_vertices() == 3 && bundle.total_indices() == 3
+        assert bundle.find("unit") is .Some(_)
+        assert bundle.find("missing") is .None
+        let model = bundle.models[0]
+        assert model.markers.len() == 1 && model.markers[0] == vec3(1.0, 2.0, 3.0)
+        assert model.nodes[0].name == "triangle.01"
+        assert model.nodes[0].pivot == vec3(1.5, 2.5, 3.0)
+        let part = model.parts[0]
+        assert model.has_clear && part.layer == .Clear && part.tinted
+        assert part.indices[0] == 0 && part.indices[1] == 1 && part.indices[2] == 2
+        let v = part.vertices[1]
+        assert v.px == 2.0 && v.py == 2.0 && v.pz == 3.0
+        assert v.nx == 0 && v.ny == 0 && v.nz == 127
+        assert v.r == 255 && v.g == 255 && v.b == 255 && v.finish_tag == 33
+    }
+}

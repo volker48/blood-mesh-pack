@@ -1,0 +1,486 @@
+namespace mesh_pack
+
+/// A 3D vector of three consecutive f32 components (12 bytes).
+@repr(C) @derive(Copy, Eq)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// An axis-aligned bounding box in model space.
+@repr(C) @derive(Copy, Eq)
+pub struct Aabb {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+/// Compact decoded vertex (20 bytes, 4-byte aligned) with these fields:
+/// - `px, py, pz`: dequantized model-space position
+/// - `nx, ny, nz`: signed normalized int8 normal (`[-127, 127]`)
+/// - `r, g, b`: sRGB vertex color bytes
+/// - `finish_tag`: packed material finish ID + tint bit
+@repr(C) @derive(Copy, Eq)
+pub struct PackedVertex {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub nx: i8
+    pub ny: i8
+    pub nz: i8
+    pub pad: i8
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub finish_tag: u8
+}
+
+/// Render pass layer for a model part.
+@derive(Copy, Eq)
+pub enum RenderLayer {
+    Opaque
+    Clear
+    Emissive
+}
+
+/// One decoded mesh part belonging to a model (static body when `node` is empty,
+/// or a named articulated node with model-space bounds).
+pub struct ModelPart {
+    pub node: str
+    pub layer: RenderLayer
+    pub tinted: bool
+    pub bounds: Aabb
+    pub vertices: Vec<PackedVertex>
+    pub indices: Vec<u32>
+}
+
+/// Bounds and precomputed rotation pivot for a moving node.
+pub struct NodeBounds {
+    pub name: str
+    pub bounds: Aabb
+    pub pivot: Vec3
+}
+
+/// One decoded 3D model from a CCMP bundle.
+pub struct Model {
+    pub key: str
+    pub has_clear: bool
+    pub bounds: Aabb
+    pub markers: Vec<Vec3>
+    pub nodes: Vec<NodeBounds>
+    pub parts: Vec<ModelPart>
+}
+
+/// All models decoded from a CCMP binary bundle (`models.bin`).
+pub struct ModelBundle {
+    pub version: u32
+    pub models: Vec<Model>
+}
+
+/// Errors returned while decoding a CCMP bundle.
+@derive(Copy, Eq)
+pub enum CcmpError {
+    BadMagic
+    Truncated
+    BadMeta
+    BadLayer
+    OutOfBounds
+}
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn aabb_center(b: Aabb) -> Vec3 {
+    Vec3 {
+        x: ((b.min.x.to_f64() + b.max.x.to_f64()) * 0.5).to_f32()
+        y: ((b.min.y.to_f64() + b.max.y.to_f64()) * 0.5).to_f32()
+        z: ((b.min.z.to_f64() + b.max.z.to_f64()) * 0.5).to_f32()
+    }
+}
+
+pub fn ModelBundle.find(b: ModelBundle, key: str) -> Option<view Model> {
+    for i in 0..b.models.len() {
+        if b.models.get_view(i) is .Some(m) {
+            if m.key == key {
+                return .Some(m)
+            }
+        }
+    }
+    .None
+}
+
+pub fn ModelBundle.total_vertices(b: ModelBundle) -> u64 {
+    let total: u64 = 0
+    for i in 0..b.models.len() {
+        if b.models.get_view(i) is .Some(m) {
+            for j in 0..m.parts.len() {
+                if m.parts.get_view(j) is .Some(p) {
+                    total += p.vertices.len()
+                }
+            }
+        }
+    }
+    total
+}
+
+pub fn ModelBundle.total_indices(b: ModelBundle) -> u64 {
+    let total: u64 = 0
+    for i in 0..b.models.len() {
+        if b.models.get_view(i) is .Some(m) {
+            for j in 0..m.parts.len() {
+                if m.parts.get_view(j) is .Some(p) {
+                    total += p.indices.len()
+                }
+            }
+        }
+    }
+    total
+}
+
+priv fn read_u32_le(data: [u8], off: u64) -> u32 fails { CcmpError } {
+    if off + 4 > data.len() { fail .Truncated }
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn read_u16_le(data: [u8], off: u64) -> u16 fails { CcmpError } {
+    if off + 2 > data.len() { fail .Truncated }
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+@overflow(wrap)
+priv fn zigzag_i16(z: u16) -> i16 {
+    let half = z >> 1
+    let sign = (0 - (z & 1))
+    (half ^ sign).to_i16()
+}
+
+@overflow(wrap)
+priv fn zigzag_i8(z: u8) -> i8 {
+    let half = z >> 1
+    let sign = (0 - (z & 1))
+    (half ^ sign).to_i8()
+}
+
+@overflow(wrap)
+priv fn zigzag_u32(z: u32) -> u32 {
+    let half = z >> 1
+    let sign = (0 - (z & 1))
+    half ^ sign
+}
+
+@overflow(wrap)
+priv fn zigzag_u16(z: u16) -> u16 {
+    let half = z >> 1
+    let sign = (0 - (z & 1))
+    half ^ sign
+}
+
+@overflow(wrap)
+priv fn wrap_add_i16(a: i16, b: i16) -> i16 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_i8(a: i8, b: i8) -> i8 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u8(a: u8, b: u8) -> u8 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u16(a: u16, b: u16) -> u16 { a + b }
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 { a + b }
+
+// Every number a bundle holds besides its counts comes through here: a box's corner, which
+// also places the vertices packed within the box, or a marker. One too large for an f32 would
+// be an infinity in every position and transform made from it.
+priv fn parse_vec3(c: std.json.Cursor) -> Vec3 fails { CcmpError } {
+    let v = try {
+        let x = c.index(0)?.as_f64()?.to_f32()
+        let y = c.index(1)?.as_f64()?.to_f32()
+        let z = c.index(2)?.as_f64()?.to_f32()
+        Vec3 { x: x, y: y, z: z }
+    } catch {
+        std.json.Bad { .. } => fail .BadMeta
+    }
+    if !std.f32.is_finite(v.x) || !std.f32.is_finite(v.y) || !std.f32.is_finite(v.z) { fail .BadMeta }
+    v
+}
+
+priv fn parse_layer(s: str) -> RenderLayer fails { CcmpError } {
+    if s == "opaque" { return .Opaque }
+    if s == "clear" { return .Clear }
+    if s == "emissive" { return .Emissive }
+    fail .BadLayer
+}
+
+priv fn safe_add(a: u64, b: u64) -> u64 fails { CcmpError } {
+    if b > std.u64.MAX - a { fail .OutOfBounds }
+    a + b
+}
+
+priv fn safe_mul(a: u64, b: u64) -> u64 fails { CcmpError } {
+    if b != 0 && a > std.u64.MAX / b { fail .OutOfBounds }
+    a * b
+}
+
+priv fn check_range(len: u64, off: u64, count: u64) fails { CcmpError } {
+    if off > len || count > len - off {
+        fail .OutOfBounds
+    }
+}
+
+// Both encodings use the full signed i16 range. Checking the endpoints of the
+// affine transform also catches an overflowing span before any vertex is unpacked.
+priv fn position_scale(lo: f32, hi: f32, mid: f32) -> f32 fails { CcmpError } {
+    let scale = ((hi - lo) * 0.5) / 32767.0
+    if !std.f32.is_finite(mid - 32768.0 * scale) || !std.f32.is_finite(mid + 32767.0 * scale) {
+        fail .BadMeta
+    }
+    scale
+}
+
+priv fn decode_part(
+    data: [u8]
+    bin_start: u64
+    planar: bool
+    c: std.json.Cursor
+) -> ModelPart fails { CcmpError } {
+    let node = try { c.field("node")?.as_str()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let layer_str = try { c.field("layer")?.as_str()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let layer = parse_layer(layer_str)?
+    let tinted = try { c.field("tinted")?.as_bool()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let vc = try { c.field("vCount")?.as_u64()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let ic = try { c.field("iCount")?.as_u64()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    if ic == 0 || ic % 3 != 0 { fail .BadMeta }
+    let idx32 = try { c.field("idx32")?.as_bool()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let min_c = try { c.field("min")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let max_c = try { c.field("max")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let bmin = parse_vec3(min_c)?
+    let bmax = parse_vec3(max_c)?
+    let pos_off = try { c.field("posOff")?.as_u64()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let norm_off = try { c.field("normOff")?.as_u64()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let col_off = try { c.field("colOff")?.as_u64()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let idx_off = try { c.field("idxOff")?.as_u64()? } catch { std.json.Bad { .. } => fail .BadMeta }
+
+    let po = safe_add(bin_start, pos_off)?
+    let no = safe_add(bin_start, norm_off)?
+    let co = safe_add(bin_start, col_off)?
+    let io = safe_add(bin_start, idx_off)?
+
+    check_range(data.len(), po, safe_mul(vc, 6)?)?
+    check_range(data.len(), no, safe_mul(vc, 3)?)?
+    check_range(data.len(), co, safe_mul(vc, 4)?)?
+    let idx_stride: u64 = if idx32 { 4 } else { 2 }
+    let idx_bytes = safe_mul(ic, idx_stride)?
+    check_range(data.len(), io, idx_bytes)?
+
+    let bounds = Aabb { min: bmin, max: bmax }
+    let mid = aabb_center(bounds)
+    let s0 = position_scale(bmin.x, bmax.x, mid.x)?
+    let s1 = position_scale(bmin.y, bmax.y, mid.y)?
+    let s2 = position_scale(bmin.z, bmax.z, mid.z)?
+
+    let verts = Vec.with_capacity<PackedVertex>(vc)
+    if planar {
+        let px: i16 = 0
+        let py: i16 = 0
+        let pz: i16 = 0
+        let nx: i8 = 0
+        let ny: i8 = 0
+        let nz: i8 = 0
+        let r: u8 = 0
+        let g: u8 = 0
+        let b: u8 = 0
+        let t: u8 = 0
+
+        for i in 0..vc {
+            let zx = data[po + i].to_u16() | (data[po + vc + i].to_u16() << 8)
+            let zy = data[po + vc * 2 + i].to_u16() | (data[po + vc * 3 + i].to_u16() << 8)
+            let zz = data[po + vc * 4 + i].to_u16() | (data[po + vc * 5 + i].to_u16() << 8)
+            px = wrap_add_i16(px, zigzag_i16(zx))
+            py = wrap_add_i16(py, zigzag_i16(zy))
+            pz = wrap_add_i16(pz, zigzag_i16(zz))
+
+            nx = wrap_add_i8(nx, zigzag_i8(data[no + i]))
+            ny = wrap_add_i8(ny, zigzag_i8(data[no + vc + i]))
+            nz = wrap_add_i8(nz, zigzag_i8(data[no + vc * 2 + i]))
+
+            r = wrap_add_u8(r, data[co + i])
+            g = wrap_add_u8(g, data[co + vc + i])
+            b = wrap_add_u8(b, data[co + vc * 2 + i])
+            t = wrap_add_u8(t, data[co + vc * 3 + i])
+
+            verts.push(PackedVertex {
+                px: mid.x + px.to_f32() * s0
+                py: mid.y + py.to_f32() * s1
+                pz: mid.z + pz.to_f32() * s2
+                nx: nx
+                ny: ny
+                nz: nz
+                pad: 0
+                r: r
+                g: g
+                b: b
+                finish_tag: t
+            })
+        }
+    } else {
+        for i in 0..vc {
+            let qx = read_u16_le(data, po + i * 6)?.to_i16()
+            let qy = read_u16_le(data, po + i * 6 + 2)?.to_i16()
+            let qz = read_u16_le(data, po + i * 6 + 4)?.to_i16()
+            verts.push(PackedVertex {
+                px: mid.x + qx.to_f32() * s0
+                py: mid.y + qy.to_f32() * s1
+                pz: mid.z + qz.to_f32() * s2
+                nx: data[no + i * 3].to_i8()
+                ny: data[no + i * 3 + 1].to_i8()
+                nz: data[no + i * 3 + 2].to_i8()
+                pad: 0
+                r: data[co + i * 4]
+                g: data[co + i * 4 + 1]
+                b: data[co + i * 4 + 2]
+                finish_tag: data[co + i * 4 + 3]
+            })
+        }
+    }
+
+    let indices = Vec.with_capacity<u32>(ic)
+    if planar {
+        if idx32 {
+            let prev: u32 = 0
+            for i in 0..ic {
+                let zz = data[io + i].to_u32()
+                    | (data[io + ic + i].to_u32() << 8)
+                    | (data[io + ic * 2 + i].to_u32() << 16)
+                    | (data[io + ic * 3 + i].to_u32() << 24)
+                prev = wrap_add_u32(prev, zigzag_u32(zz))
+                if prev.to_u64() >= vc { fail .OutOfBounds }
+                indices.push(prev)
+            }
+        } else {
+            let prev: u16 = 0
+            for i in 0..ic {
+                let zz = data[io + i].to_u16() | (data[io + ic + i].to_u16() << 8)
+                prev = wrap_add_u16(prev, zigzag_u16(zz))
+                if prev.to_u64() >= vc { fail .OutOfBounds }
+                indices.push(prev.to_u32())
+            }
+        }
+    } else {
+        if idx32 {
+            for i in 0..ic {
+                let idx = read_u32_le(data, io + i * 4)?
+                if idx.to_u64() >= vc { fail .OutOfBounds }
+                indices.push(idx)
+            }
+        } else {
+            for i in 0..ic {
+                let idx = read_u16_le(data, io + i * 2)?.to_u32()
+                if idx.to_u64() >= vc { fail .OutOfBounds }
+                indices.push(idx)
+            }
+        }
+    }
+
+    ModelPart {
+        node: node
+        layer: layer
+        tinted: tinted
+        bounds: bounds
+        vertices: move verts
+        indices: move indices
+    }
+}
+
+priv fn decode_model(
+    data: [u8]
+    bin_start: u64
+    planar: bool
+    c: std.json.Cursor
+) -> Model fails { CcmpError } {
+    let key = try { c.field("key")?.as_str()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let min_c = try { c.field("min")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let max_c = try { c.field("max")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    let bmin = parse_vec3(min_c)?
+    let bmax = parse_vec3(max_c)?
+
+    let markers = Vec.new<Vec3>()
+    let points = try { c.get_field("markers")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    if points is .Some(cursor) {
+        let markers_c = cursor
+        loop {
+            let next = try { markers_c.next_elem()? } catch { std.json.Bad { .. } => fail .BadMeta }
+            let .Some(elem) = next else { break }
+            markers.push(parse_vec3(elem)?)
+        }
+    }
+
+    let nodes = Vec.new<NodeBounds>()
+    let nodes_c = try { c.field("nodes")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    loop {
+        let next = try { nodes_c.next_field()? } catch { std.json.Bad { .. } => fail .BadMeta }
+        let .Some(f) = next else { break }
+        let name = try { f.key_str()? } catch { std.json.Bad { .. } => fail .BadMeta }
+        let lo_c = try { f.value.index(0)? } catch { std.json.Bad { .. } => fail .BadMeta }
+        let lo = parse_vec3(lo_c)?
+        let hi_c = try { f.value.index(1)? } catch { std.json.Bad { .. } => fail .BadMeta }
+        let hi = parse_vec3(hi_c)?
+        let nb = Aabb { min: lo, max: hi }
+        let pv = aabb_center(nb)
+        nodes.push(NodeBounds { name: name, bounds: nb, pivot: pv })
+    }
+
+    let parts = Vec.new<ModelPart>()
+    let has_clear = false
+    let parts_c = try { c.field("parts")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    loop {
+        let next = try { parts_c.next_elem()? } catch { std.json.Bad { .. } => fail .BadMeta }
+        let .Some(elem) = next else { break }
+        let part = decode_part(data, bin_start, planar, elem)?
+        if part.layer == .Clear { has_clear = true }
+        parts.push(move part)
+    }
+
+    Model {
+        key: key
+        has_clear: has_clear
+        bounds: Aabb { min: bmin, max: bmax }
+        markers: move markers
+        nodes: move nodes
+        parts: move parts
+    }
+}
+
+/// Decodes a complete CCMP binary model bundle (`models.bin`).
+pub fn decode(data: [u8]) -> ModelBundle fails { CcmpError } {
+    if data.len() < 8 { fail .Truncated }
+    if data[0] != 0x43 || data[1] != 0x43 || data[2] != 0x4D || data[3] != 0x50 {
+        fail .BadMagic
+    }
+    let json_len = read_u32_le(data, 4)?.to_u64()
+    let pad = (4 - (json_len & 3)) & 3
+    let bin_start = 8 + json_len + pad
+    if bin_start > data.len() { fail .Truncated }
+
+    let meta_bytes = data[8..(8 + json_len)]
+    let root = std.json.Cursor.new(meta_bytes)
+    let raw_version = try { root.field("v")?.as_u64()? } catch { std.json.Bad { .. } => fail .BadMeta }
+    if raw_version != 1 && raw_version != 2 { fail .BadMeta }
+    let version = raw_version.to_u32()
+    let planar = version == 2
+
+    let models = Vec.new<Model>()
+    let models_c = try { root.field("models")? } catch { std.json.Bad { .. } => fail .BadMeta }
+    loop {
+        let next = try { models_c.next_elem()? } catch { std.json.Bad { .. } => fail .BadMeta }
+        let .Some(elem) = next else { break }
+        models.push(decode_model(data, bin_start, planar, elem)?)
+    }
+
+    ModelBundle { version: version, models: move models }
+}
